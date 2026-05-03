@@ -63,10 +63,11 @@
 - 创建 `backend/app/models/raw_data.py`，包含 RawData 模型（字段：id, task_id, platform, content, author, likes, comments, publish_time, collected_at）
 - 创建 `backend/app/models/analysis_result.py`，包含 AnalysisResult 模型（字段：id, task_id, category, hot_topics, pain_points, suggestions, created_at）
 - 所有模型使用 SQLAlchemy 2.0 风格（ declarative base、relationship）
+- 在 `database.py` 的 `init_db()` 函数中调用 `Base.metadata.create_all()` 创建所有表（MVP 阶段不使用 Alembic）
 
 **验证方法**：
 - 执行 `python -c "from app.models.task import Task; from app.models.raw_data import RawData; from app.models.analysis_result import AnalysisResult; print('Models imported successfully')"`
-- 在数据库中执行 `.tables` 确认三张表存在
+- 启动应用后，在数据库中执行 `.tables` 确认三张表存在
 - 执行 `python -c "from app.core.database import get_db; import asyncio; asyncio.run(list(get_db()))"` 确认数据库连接正常
 
 ---
@@ -222,12 +223,14 @@
   - `PAIN_POINT_PROMPT`（对应 memory-bank/design-document.md 3.3.2 痛点识别 Prompt）
   - `SUGGESTION_PROMPT`（对应 memory-bank/design-document.md 3.3.2 创业建议 Prompt）
   - 模板使用 f-string 占位符 `{user_data}` 和 `{pain_points}`
+  - **必须要求 Claude 返回 JSON 格式**（Prompt 末尾添加：`请以 JSON 格式返回，格式如下：{"pain_points": [{"title": "...", "evidence": "...", "severity": "高/中/低"}]}`)
 - 创建模板渲染函数 `render_pain_point_prompt(user_data: str) -> str`
 - 创建模板渲染函数 `render_suggestion_prompt(pain_points: str) -> str`
 
 **验证方法**：
 - 执行 `python -c "from app.services.prompts import PAIN_POINT_PROMPT, SUGGESTION_PROMPT, render_pain_point_prompt; print(len(PAIN_POINT_PROMPT))"`
 - 验证 `render_pain_point_prompt("test data")` 返回字符串包含 "test data" 和 Prompt 指令
+- 验证 Prompt 末尾包含 JSON 格式要求
 
 ---
 
@@ -240,11 +243,14 @@
   - 方法：将 RawData 列表格式化为文本输入
   - 方法：调用 `AnthropicClient.call_claude()` 执行分析
   - 方法：解析 JSON 返回结果（包含 pain_points 列表）
+- **JSON 解析容错**：若解析失败，记录原始响应日志，返回降级结果（基础统计推断的痛点）
+- **错误响应格式**：`{"code": "PARSE_ERROR", "message": "JSON解析失败", "detail": "原始响应..."}`
 
 **验证方法**：
 - 创建测试数据：`raw_data = [RawData(content="课程太贵了"), RawData(content="老师不专业")]`
 - 调用 `await service.identify_pain_points(raw_data)`
 - 验证返回列表，每个元素包含 `title`、`evidence`、`severity` 字段
+- 模拟返回非 JSON，验证降级逻辑和错误日志
 
 ---
 
@@ -267,15 +273,25 @@
 
 **任务**：
 - 在 `AnalysisService` 中添加方法：
-  - `async def generate_hot榜单(raw_data: list[RawData]) -> dict`
+  - `async def generate_hot_topics(raw_data: list[RawData]) -> dict`
   - 识别数据中的分类（使用关键词聚类或 AI 分类）
   - 计算每个分类下的热点话题及热度分
   - 返回热榜结构（对应 memory-bank/design-document.md 3.4.1 节）
 
+**热度分计算规则**（两步走）：
+1. **基础热度公式**：`heat_score = likes * 1 + comments * 2 + shares * 3`
+2. **AI 多维增强**：调用 Claude 对基础热度进行加权分析，综合考虑：
+   - 内容原创性（转发比例低 → 原创度高 → 加权）
+   - 时间衰减（越新的内容权重越高）
+   - 内容深度（评论长度、互动质量）
+   - 平台差异（不同平台的传播系数不同）
+   - 输出最终 `heat_score` 和 `heat_level`（高/中/低）
+
 **验证方法**：
-- 调用 `await service.generate_hot榜单(raw_data)`
+- 调用 `await service.generate_hot_topics(raw_data)`
 - 验证返回包含 `total_posts`、`hot_categories` 字段
 - 验证 `hot_categories` 列表中每个元素包含 `name`、`hot_topics`
+- 验证每个 `hot_topics` 包含 `heat_score`、`heat_level`
 
 ---
 
@@ -338,23 +354,30 @@
   - 使用 `setInterval` 每 3 秒调用 `getTaskStatus`
   - 状态变化时停止轮询
   - 返回 `{ status, progress, isLoading }`
+- **熔断降级策略**：
+  - 最大轮询时长：5 分钟（300 秒），超时后停止轮询
+  - 连续失败次数：5 次，触发熔断
+  - 熔断后：调用 `getReport(task_id)` 尝试获取已有结果（部分完成也返回）
+  - 若仍失败：返回 `{ status: 'unknown', partial_data: true }`，前端展示已有数据并提示"数据采集中，请稍后刷新"
 - 在结果页使用此 Hook
 
 **验证方法**：
 - 创建任务后打开结果页
 - 验证控制台显示轮询请求
 - 任务完成后验证 isLoading 变为 false
+- 模拟网络错误，验证熔断触发（5 次失败后停止）
+- 模拟超时（5分钟），验证停止轮询并返回部分数据
 
 ---
 
 ### 步骤 4.5：实现热榜展示组件
 
 **任务**：
-- 创建 `frontend/src/components/Hot榜单List.tsx`：
+- 创建 `frontend/src/components/HotTopicsList.tsx`：
   - 接收热榜数据（对应 memory-bank/design-document.md 3.4.1 结构）
   - 按分类分组展示
   - 每个热点显示标题、热度分、证据数量
-- 创建 `frontend/src/components/Hot榜单Card.tsx`：
+- 创建 `frontend/src/components/HotTopicsCard.tsx`：
   - 单个热点卡片
   - 点击展开显示原始证据示例
 
@@ -420,7 +443,7 @@
 
 **任务**：
 - 安装测试依赖：`pytest`、`pytest-asyncio`、`pytest-cov`
-- 创建 `backend/tests/` 目录
+- 创建项目根目录 `tests/` 目录（与 backend/ 平级）
 - 为每个 service 创建测试文件：
   - `tests/test_collector_weibo.py`
   - `tests/test_analysis_service.py`
@@ -436,7 +459,7 @@
 ### 步骤 5.2：API 端到端测试
 
 **任务**：
-- 创建 `backend/tests/test_api.py`：
+- 创建 `tests/test_api.py`：
   - 使用 `httpx.AsyncClient` 测试所有 API 端点
   - 测试任务创建 → 状态查询 → 结果获取完整流程
 - 测试错误处理（无效 task_id、无效参数）

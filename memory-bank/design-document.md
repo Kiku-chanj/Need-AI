@@ -56,11 +56,11 @@ NeedAI 是一款面向个人开发者和创业者的需求挖掘工具，通过�
 
 | 层级 | 技术选型 | 说明 |
 |------|----------|------|
-| 前端 | React + Vite + Ant Design | 轻量级 UI 框架 |
+| 前端 | React + Vite + Tailwind CSS + shadcn/ui | 轻量、可定制、无依赖锁死 |
 | 后端 | Python 3.11+ / FastAPI | 高性能异步 API |
 | 数据库 | SQLite | 轻量级，零配置，适合个人/小规模部署 |
 | AI | Anthropic Claude API | 支持 Claude 3.5 Sonnet/Opus |
-| 爬虫 | Playwright / requests | 模拟浏览器 / API 抓取 |
+| 爬虫 | httpx + BeautifulSoup | 轻量快速，90% 场景够用（Playwright 作降级方案） |
 | 部署 | Docker + Docker Compose / 一键脚本 | 灵活选择 |
 
 ### 2.3 目录结构
@@ -189,6 +189,12 @@ NeedAI/
 2. 每个痛点附带 2-3 个原始证据（原文摘要）
 3. 按痛点严重程度/出现频率排序
 4. 用中文回答
+5. **必须以 JSON 格式返回**，格式如下：
+{
+  "pain_points": [
+    {"title": "痛点标题", "evidence": ["证据1", "证据2"], "severity": "高/中/低"}
+  ]
+}
 
 数据：
 {user_data}
@@ -203,6 +209,12 @@ NeedAI/
 1. 每个建议说明：解决的问题、目标用户、简单商业模式
 2. 评估可行性和竞争程度（低/中/高）
 3. 用中文回答，简洁明了
+4. **必须以 JSON 格式返回**，格式如下：
+{
+  "suggestions": [
+    {"title": "建议标题", "target_user": "目标用户", "business_model": "商业模式", "feasibility": "低/中/高", "competition": "低/中/高"}
+  ]
+}
 
 痛点分析：
 {pain_points}
@@ -244,6 +256,7 @@ class AIService:
           {
             "title": "师资水平参差不齐",
             "heat_score": 95,
+            "heat_level": "高",
             "evidence_count": 320,
             "examples": ["原始数据示例1", "原始数据示例2"]
           }
@@ -257,6 +270,24 @@ class AIService:
   }
 }
 ```
+
+#### 3.4.2 热度分计算规则
+
+热度分计算采用**两步走**策略：
+
+1. **基础热度公式**：
+   ```
+   heat_score = likes * 1 + comments * 2 + shares * 3
+   ```
+
+2. **AI 多维增强**：
+   调用 Claude 对基础热度进行加权分析，综合考虑以下维度：
+   - **内容原创性**：转发比例低的帖子加权更高
+   - **时间衰减**：越新的内容权重越高（近期热点）
+   - **内容深度**：评论长度、互动质量
+   - **平台差异**：不同平台的传播系数（小红书 1.2、微博 1.0）
+
+   输出：`heat_score`（0-100）和 `heat_level`（高/中/低）
 
 ### 3.5 可视化模块
 
@@ -328,6 +359,28 @@ GET /api/v1/report/{task_id}
 ```
 GET /api/v1/visualization/{task_id}
 ```
+
+### 4.5 错误响应格式
+
+所有 API 错误统一返回以下格式：
+
+```json
+{
+  "code": "ERROR_CODE",
+  "message": "错误信息描述",
+  "detail": "详细信息（可选）"
+}
+```
+
+**错误码规范**：
+
+| HTTP 状态码 | code | 说明 |
+|-------------|------|------|
+| 400 | `INVALID_PARAM` | 参数错误 |
+| 404 | `TASK_NOT_FOUND` | 任务不存在 |
+| 422 | `VALIDATION_ERROR` | Pydantic 验证失败 |
+| 500 | `INTERNAL_ERROR` | 服务器内部错误 |
+| 503 | `SERVICE_UNAVAILABLE` | 服务不可用（外部 API 超时等） |
 
 ---
 
